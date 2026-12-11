@@ -6,6 +6,27 @@
         <description>PiPanel 的稳定版自动更新</description>
         <language>zh-cn</language>
         <item>
+            <title>1.0.7</title>
+            <pubDate>Fri, 11 Dec 2026 17:00:31 +0800</pubDate>
+            <link>https://github.com/Lyle-xub/PiPanel/releases/tag/v1.0.7</link>
+            <sparkle:version>13</sparkle:version>
+            <sparkle:shortVersionString>1.0.7</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+            <description><![CDATA[
+                <h2>PiPanel 1.0.7</h2>
+                <p>重写摇晃触发算法，修复全屏误触缩小问题，新增丝滑过渡动画并大幅提升整体性能。</p>
+                <ul>
+                    <li>重写摇晃鼠标进小窗算法，加入向量迟滞、反向折返与窗口实体联动校验，大幅消除误触。</li>
+                    <li>修复原生全屏与无边框全屏应用内摇晃或触发导致窗口被缩小但无法进小窗的问题。</li>
+                    <li>新增 120Hz GPU 源窗口→小窗连续形变过渡动画与关闭回弹，统一优化全局微动效。</li>
+                    <li>核心热路径零桥接与事件驱动缓存优化，非阻塞 GPU 下采样并显著降低 CPU/内存开销。</li>
+                    <li>改善原生右键菜单、悬浮弹窗与非激活面板事件转发的稳定性。</li>
+                </ul>
+                <p>181 项自动化测试通过；支持 Apple Silicon 和 Intel Mac，安装包已签名并通过 Apple 公证。</p>
+            ]]></description>
+            <enclosure url="https://github.com/Lyle-xub/PiPanel/releases/download/v1.0.7/PiPanel-1.0.7-macOS-universal.zip" length="15437098" type="application/octet-stream" sparkle:edSignature="g2GyxO5Ht6G6mp7UgClLFhcdXk6lMa99wBjy2+3MQ2TEW59aHydNEws7P54gO7tt4wcp2CZx61ywhUOMKTq+Ag=="/>
+        </item>
+        <item>
             <title>1.0.6</title>
             <pubDate>Sat, 03 Oct 2026 14:21:41 +0800</pubDate>
             <link>https://github.com/Lyle-xub/PiPanel/releases/tag/v1.0.6</link>
