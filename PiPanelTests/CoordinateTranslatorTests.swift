@@ -1058,3 +1058,96 @@ final class VirtualDisplayPlacementTests: XCTestCase {
         )
     }
 }
+
+final class FullscreenWindowPolicyTests: XCTestCase {
+    private let primary = CGRect(x: 0, y: 0, width: 1728, height: 1117)
+    private let secondary = CGRect(x: 1728, y: 0, width: 2560, height: 1440)
+
+    func testBorderlessFullscreenCoveringDisplayIsBlocked() {
+        XCTAssertTrue(FullscreenWindowPolicy.isBorderlessFullscreen(
+            windowFrame: primary,
+            physicalFrames: [primary, secondary]
+        ))
+        XCTAssertTrue(FullscreenWindowPolicy.shouldBlockGestureActivation(
+            isAXFullScreen: false,
+            windowFrame: primary,
+            physicalFrames: [primary, secondary]
+        ))
+    }
+
+    func testOrdinaryMaximizedWindowBelowMenuBarIsAllowed() {
+        let maximized = CGRect(x: 0, y: 38, width: 1728, height: 1079)
+        XCTAssertFalse(FullscreenWindowPolicy.isBorderlessFullscreen(
+            windowFrame: maximized,
+            physicalFrames: [primary, secondary]
+        ))
+        XCTAssertFalse(FullscreenWindowPolicy.shouldBlockGestureActivation(
+            isAXFullScreen: false,
+            windowFrame: maximized,
+            physicalFrames: [primary, secondary]
+        ))
+    }
+
+    func testNativeAXFullScreenIsAlwaysBlocked() {
+        let frame = CGRect(x: 100, y: 100, width: 1200, height: 800)
+        XCTAssertTrue(FullscreenWindowPolicy.shouldBlockGestureActivation(
+            isAXFullScreen: true,
+            windowFrame: frame,
+            physicalFrames: [primary]
+        ))
+    }
+
+    func testBorderlessFullscreenOnSecondaryDisplayIsBlocked() {
+        let borderlessSecondary = CGRect(x: 1728, y: 0, width: 2560, height: 1438)
+        XCTAssertTrue(FullscreenWindowPolicy.isBorderlessFullscreen(
+            windowFrame: borderlessSecondary,
+            physicalFrames: [primary, secondary]
+        ))
+    }
+}
+
+final class WindowTransitionGeometryTests: XCTestCase {
+    private let physicalDisplay = CGRect(x: 0, y: 0, width: 1728, height: 1117)
+
+    func testHeroMorphAllowedForVisibleWindowMovingToCorner() {
+        let source = CGRect(x: 200, y: 180, width: 1100, height: 720)
+        let target = CGRect(x: 1364, y: 840, width: 340, height: 222)
+        XCTAssertTrue(WindowTransitionGeometry.shouldUseHeroMorph(
+            sourceAppKitFrame: source,
+            targetPanelFrame: target,
+            physicalAppKitFrames: [physicalDisplay]
+        ))
+    }
+
+    func testHeroMorphRejectedForOffscreenTinyOrIdenticalFrame() {
+        let target = CGRect(x: 1364, y: 840, width: 340, height: 222)
+        XCTAssertFalse(WindowTransitionGeometry.shouldUseHeroMorph(
+            sourceAppKitFrame: CGRect(x: 4000, y: 100, width: 800, height: 600),
+            targetPanelFrame: target,
+            physicalAppKitFrames: [physicalDisplay]
+        ))
+        XCTAssertFalse(WindowTransitionGeometry.shouldUseHeroMorph(
+            sourceAppKitFrame: CGRect(x: 200, y: 200, width: 40, height: 40),
+            targetPanelFrame: target,
+            physicalAppKitFrames: [physicalDisplay]
+        ))
+        XCTAssertFalse(WindowTransitionGeometry.shouldUseHeroMorph(
+            sourceAppKitFrame: target,
+            targetPanelFrame: target,
+            physicalAppKitFrames: [physicalDisplay]
+        ))
+    }
+
+    func testCanvasLayoutEnclosesBothFramesWithShadowPadding() {
+        let start = CGRect(x: 120, y: 150, width: 900, height: 600)
+        let end = CGRect(x: 1340, y: 820, width: 340, height: 220)
+        let layout = WindowTransitionGeometry.canvasLayout(from: start, to: end)
+
+        XCTAssertTrue(layout.canvasFrame.contains(start))
+        XCTAssertTrue(layout.canvasFrame.contains(end))
+        XCTAssertEqual(layout.localStart.offsetBy(dx: layout.canvasFrame.minX, dy: layout.canvasFrame.minY), start)
+        XCTAssertEqual(layout.localEnd.offsetBy(dx: layout.canvasFrame.minX, dy: layout.canvasFrame.minY), end)
+        XCTAssertGreaterThanOrEqual(layout.localStart.minX, WindowTransitionGeometry.shadowPadding)
+        XCTAssertGreaterThanOrEqual(layout.canvasFrame.maxX - end.maxX, WindowTransitionGeometry.shadowPadding)
+    }
+}

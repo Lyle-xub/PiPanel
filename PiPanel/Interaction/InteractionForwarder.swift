@@ -100,9 +100,10 @@ final class InteractionForwarder {
     /// local coordinates — both to update the visible indicator, and, if that position has moved
     /// past the mirrored window's edge, to hand control back to the real screen.
     private func handleCapturedMouseMoved() {
-        guard isCaptured, let capturedContentFrame = captureSession?.currentCapturedContentFrame(),
-              capturedContentFrame.width > 0, capturedContentFrame.height > 0,
-              let current = CGEvent(source: nil)?.location else { return }
+        guard isCaptured,
+              let capturedContentFrame = captureSession?.currentCapturedContentFrame(readLiveFrame: false),
+              capturedContentFrame.width > 0, capturedContentFrame.height > 0 else { return }
+        let current = ScreenGeometryCache.shared.quartzPoint(fromAppKitPoint: NSEvent.mouseLocation)
 
         let fracX = (current.x - capturedContentFrame.minX) / capturedContentFrame.width
         let fracYFromTop = (current.y - capturedContentFrame.minY) / capturedContentFrame.height
@@ -168,8 +169,7 @@ final class InteractionForwarder {
         let screenPoint = panel.convertPoint(toScreen: windowPoint)
         // AppKit screen space (bottom-left origin) -> Quartz space (top-left origin), the same
         // conversion used elsewhere for CGWarpMouseCursorPosition.
-        let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
-        let quartzPoint = CGPoint(x: screenPoint.x, y: primaryHeight - screenPoint.y)
+        let quartzPoint = ScreenGeometryCache.shared.quartzPoint(fromAppKitPoint: screenPoint)
         CGWarpMouseCursorPosition(quartzPoint)
         NSCursor.arrow.set()
     }

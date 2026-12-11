@@ -39,6 +39,8 @@
 		864D0147E7D89CA53D4EB971 /* VirtualDisplayCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = EB08EB0D9365F2AD14BDCF09 /* VirtualDisplayCoordinator.swift */; };
 		903533985AD59CE9B69F599D /* PermissionRowView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2DBE2F5C4EBAAA621DB6BD51 /* PermissionRowView.swift */; };
 		95FCCC359E7975F7ACF06DE2 /* CoordinateTranslatorTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACC703C76D283E57E5BF58C5 /* CoordinateTranslatorTests.swift */; };
+		A1E4F0029C2B4D6E8F102346 /* PerformancePrimitives.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1E4F0019C2B4D6E8F102345 /* PerformancePrimitives.swift */; };
+		A1E4F0049C2B4D6E8F102348 /* WindowTransitionAnimator.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1E4F0039C2B4D6E8F102347 /* WindowTransitionAnimator.swift */; };
 		A4438B1846159D1C936750CD /* WindowEnumerator.swift in Sources */ = {isa = PBXBuildFile; fileRef = E57913F3802D17A376FB739D /* WindowEnumerator.swift */; };
 		ABC8C123D027AF6AB6DE081D /* NSColor+Hex.swift in Sources */ = {isa = PBXBuildFile; fileRef = 774BC69C7EDB25465675363C /* NSColor+Hex.swift */; };
 		AF56D06AB0B1949CE9E4EBDE /* SettingsRootView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6B12C9E01CD0B201608A9CB6 /* SettingsRootView.swift */; };
@@ -111,6 +113,8 @@
 		8A240CD1CF25DFB94FB426C5 /* SettingsWindowController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsWindowController.swift; sourceTree = "<group>"; };
 		9A76EFBF8FD44E1E71621D23 /* PiPSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PiPSession.swift; sourceTree = "<group>"; };
 		A173CC0A2B8FB1F32F749F0B /* WelcomeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WelcomeView.swift; sourceTree = "<group>"; };
+		A1E4F0019C2B4D6E8F102345 /* PerformancePrimitives.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PerformancePrimitives.swift; sourceTree = "<group>"; };
+		A1E4F0039C2B4D6E8F102347 /* WindowTransitionAnimator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WindowTransitionAnimator.swift; sourceTree = "<group>"; };
 		A84F5167DDC91215D4F5B670 /* AXWindowLocator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AXWindowLocator.swift; sourceTree = "<group>"; };
 		ACC703C76D283E57E5BF58C5 /* CoordinateTranslatorTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CoordinateTranslatorTests.swift; sourceTree = "<group>"; };
 		B034661F91B867E233A27265 /* PiPSessionManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PiPSessionManager.swift; sourceTree = "<group>"; };
@@ -209,6 +213,7 @@
 				C186E5F512EE94DC8DA476B3 /* PiPPanelController.swift */,
 				B034661F91B867E233A27265 /* PiPSessionManager.swift */,
 				80E70584590638979CC31A8A /* PiPVideoLayerView.swift */,
+				A1E4F0039C2B4D6E8F102347 /* WindowTransitionAnimator.swift */,
 			);
 			path = PiPPanel;
 			sourceTree = "<group>";
@@ -287,6 +292,7 @@
 			children = (
 				0EA5D849008FFAC85D675A92 /* CGVirtualDisplayPrivate.h */,
 				774BC69C7EDB25465675363C /* NSColor+Hex.swift */,
+				A1E4F0019C2B4D6E8F102345 /* PerformancePrimitives.swift */,
 				01AF7CBFFD520347D21462D6 /* PiPanelLogger.swift */,
 			);
 			path = Support;
@@ -464,6 +470,7 @@
 				ABC8C123D027AF6AB6DE081D /* NSColor+Hex.swift in Sources */,
 				3A7290E59042B9315233E7FA /* NowPlayingModels.swift in Sources */,
 				189CCA81F2EF66EE9730E9B6 /* NowPlayingMonitor.swift in Sources */,
+				A1E4F0029C2B4D6E8F102346 /* PerformancePrimitives.swift in Sources */,
 				903533985AD59CE9B69F599D /* PermissionRowView.swift in Sources */,
 				79A8875F0C6ECD99D033076C /* PermissionsManager.swift in Sources */,
 				8477BBAE331C791896BA1D15 /* PermissionsSettingsView.swift in Sources */,
@@ -486,6 +493,7 @@
 				A4438B1846159D1C936750CD /* WindowEnumerator.swift in Sources */,
 				0B8C3FCFB71087EDD9E81B02 /* WindowInfo.swift in Sources */,
 				252941BD0CD2702D8EB0AFB7 /* WindowPickerView.swift in Sources */,
+				A1E4F0049C2B4D6E8F102348 /* WindowTransitionAnimator.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

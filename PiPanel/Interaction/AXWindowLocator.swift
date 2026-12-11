@@ -62,17 +62,7 @@ enum AXWindowLocator {
     /// Reads the WindowServer's current frame for the original CGWindowID. This remains the
     /// authoritative identity when a fullscreen transition leaves the cached AX element stale.
     static func currentFrame(ofWindowID windowID: CGWindowID) -> CGRect? {
-        guard let rawList = CGWindowListCopyWindowInfo(
-            [.optionIncludingWindow, .excludeDesktopElements],
-            windowID
-        ) as? [[String: Any]],
-        let entry = rawList.first,
-        let bounds = entry[kCGWindowBounds as String] as? [String: Any],
-        let frame = CGRect(dictionaryRepresentation: bounds as CFDictionary),
-        frame.width > 0, frame.height > 0 else {
-            return nil
-        }
-        return frame
+        WindowListReader.windowBounds(for: windowID)
     }
 
     static func frame(of window: AXUIElement) -> CGRect? {

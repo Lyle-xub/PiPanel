@@ -2,6 +2,7 @@ import ScreenCaptureKit
 import CoreMedia
 import AppKit
 import ApplicationServices
+import os
 
 protocol CaptureSessionDelegate: AnyObject {
     func captureSessionDidStop(_ session: CaptureSession, error: Error?)
@@ -64,7 +65,9 @@ final class CaptureSession: NSObject {
     weak var delegate: CaptureSessionDelegate?
     private let framePresenter: LatestVideoFramePresenter
 
-    private(set) var virtualDisplayHost: VirtualDisplayHost?
+    private(set) var virtualDisplayHost: VirtualDisplayHost? {
+        didSet { refreshCachedContentSize() }
+    }
     private(set) var originalFrame: CGRect?
     private(set) var axWindow: AXUIElement?
     /// Unlike windowInfo, which identifies the window the user originally selected, these track
@@ -81,7 +84,9 @@ final class CaptureSession: NSObject {
     /// Supplies the other active sessions when a replacement window forces this virtual display
     /// to grow. The same topology repair used during initial startup must also protect siblings.
     var siblingSessionsProvider: (() -> [CaptureSession])?
-    private(set) var framedRect: CGRect = .zero
+    private(set) var framedRect: CGRect = .zero {
+        didSet { refreshCachedContentSize() }
+    }
     private(set) var presentationState: PresentationState = .starting
     /// The size the window should be placed at on the virtual display — starts equal to
     /// originalFrame.size but diverges once resizeSourceWindow (PiP-panel edge-drag resize) is
@@ -185,7 +190,8 @@ final class CaptureSession: NSObject {
 
     private var stream: SCStream?
     private let sampleQueue = DispatchQueue(label: "com.pipanel.mac.capture.sampleQueue")
-    private var lastFrameDate = Date()
+    private let cachedContentSizeLock = OSAllocatedUnfairLock(initialState: CGSize.zero)
+    private var lastFrameMediaTime: CFTimeInterval = CACurrentMediaTime()
     private var stallTimer: DispatchSourceTimer?
     /// Keeps the crop in sync with the window's live frame for as long as the session is
     /// presenting in PiP — see startFrameWatch.
@@ -193,7 +199,9 @@ final class CaptureSession: NSObject {
     /// True while the source fills the private display. Some apps expose AXFullScreen; Chromium-
     /// based apps and Bilibili can instead grow a normal AX window to the display's raw pixel
     /// dimensions. Both cases must use the full-display capture coordinate space.
-    private var isSourceNativeFullScreen = false
+    private var isSourceNativeFullScreen = false {
+        didSet { refreshCachedContentSize() }
+    }
     /// See observeScreenParameterChanges/reanchorAfterDisplayReconfiguration.
     private var screenParamsObserver: NSObjectProtocol?
     private var isReanchoring = false
@@ -301,6 +309,7 @@ final class CaptureSession: NSObject {
             debugTrace("vdisplay: live resize FAILED requestedLongEdge=\(longEdge) pixelSize=(\(pixelSize.width), \(pixelSize.height))")
             return
         }
+        refreshCachedContentSize()
         debugTrace("vdisplay: live resize applied requestedLongEdge=\(longEdge) pixelSize=(\(pixelSize.width), \(pixelSize.height)) coordinateBounds=\(host.bounds)")
 
         // The mode changed underneath the running SCStream. Updating only VirtualDisplayHost's
@@ -466,6 +475,24 @@ final class CaptureSession: NSObject {
             throw CaptureSessionError.windowNotAccessible
         }
         self.axWindow = axWindow
+
+        // Never issue AX setFrame against a native or borderless fullscreen window: macOS blocks
+        // moving it out of its fullscreen Space while still shrinking its size in place.
+        let initialFrame = AXWindowLocator.frame(of: axWindow) ?? windowInfo.frame
+        let physicalFrames = Self.physicalDisplayFrames()
+        if AXWindowLocator.isFullScreen(axWindow) {
+            guard await Self.exitNativeFullscreenBeforePiP(axWindow: axWindow) else {
+                debugTrace("fullscreen: refusing PiP start because window \(windowInfo.id) stayed in native fullscreen")
+                throw CaptureSessionError.windowNotAccessible
+            }
+        } else if FullscreenWindowPolicy.isBorderlessFullscreen(
+            windowFrame: initialFrame,
+            physicalFrames: physicalFrames
+        ) {
+            debugTrace("fullscreen: refusing PiP start on borderless fullscreen window \(windowInfo.id) frame=\(initialFrame)")
+            throw CaptureSessionError.windowNotAccessible
+        }
+
         let originalFrame = AXWindowLocator.frame(of: axWindow) ?? windowInfo.frame
         self.originalFrame = originalFrame
         currentPiPSize = originalFrame.size
@@ -590,6 +617,8 @@ final class CaptureSession: NSObject {
 
         let stream = SCStream(filter: filter, configuration: config, delegate: self)
         try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: sampleQueue)
+        lastFrameMediaTime = CACurrentMediaTime()
+        refreshCachedContentSize()
         try await stream.startCapture()
         self.stream = stream
         presentationState = .pip
@@ -739,10 +768,30 @@ final class CaptureSession: NSObject {
     /// tolerate float jitter) makes the crop match wherever the window actually settles, however
     /// long that takes for a given app, up to a generous cap before giving up and using whatever
     /// was last read.
+    /// Cleanly exits native macOS fullscreen before attempting to move a window onto a virtual
+    /// display. Returns false if the window remains fullscreen so PiP startup aborts without ever
+    /// mutating the fullscreen window's geometry.
+    private static func exitNativeFullscreenBeforePiP(axWindow: AXUIElement) async -> Bool {
+        let error = AXWindowLocator.setFullScreen(false, on: axWindow)
+        guard error == .success else { return false }
+        let backoffNs: [UInt64] = [40_000_000, 60_000_000, 80_000_000, 100_000_000]
+        for attempt in 0..<18 {
+            let delay = backoffNs[min(attempt, backoffNs.count - 1)]
+            try? await Task.sleep(nanoseconds: delay)
+            if !AXWindowLocator.isFullScreen(axWindow) {
+                try? await Task.sleep(nanoseconds: 80_000_000)
+                return !AXWindowLocator.isFullScreen(axWindow)
+            }
+        }
+        return !AXWindowLocator.isFullScreen(axWindow)
+    }
+
     private static func waitForFrameToSettle(axWindow: AXUIElement, fallback: CGRect) async -> CGRect {
         var previous: CGRect?
-        for _ in 0..<12 {
-            try? await Task.sleep(nanoseconds: 100_000_000)
+        let backoffNs: [UInt64] = [20_000_000, 30_000_000, 45_000_000, 60_000_000, 80_000_000]
+        for attempt in 0..<16 {
+            let delay = backoffNs[min(attempt, backoffNs.count - 1)]
+            try? await Task.sleep(nanoseconds: delay)
             guard let current = AXWindowLocator.frame(of: axWindow) else { continue }
             if let previous, isApproximatelyEqual(previous, current) {
                 return current
@@ -856,28 +905,28 @@ final class CaptureSession: NSObject {
     }
 
     private static func onScreenSourceWindowSnapshots(ownerPID: pid_t) -> [SourceWindowSnapshot] {
-        guard let rawWindows = CGWindowListCopyWindowInfo(
-            [.optionOnScreenOnly, .excludeDesktopElements],
-            kCGNullWindowID
-        ) as? [[String: Any]] else { return [] }
-
-        return rawWindows.compactMap { info in
-            guard (info[kCGWindowLayer as String] as? NSNumber)?.intValue == 0,
-                  (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == ownerPID,
-                  ((info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1) > 0.01,
-                  let id = (info[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
-                  let bounds = info[kCGWindowBounds as String] as? NSDictionary,
-                  let frame = CGRect(dictionaryRepresentation: bounds),
-                  frame.width > 60, frame.height > 60 else { return nil }
-            return SourceWindowSnapshot(
-                id: CGWindowID(id),
-                title: info[kCGWindowName as String] as? String,
-                frame: frame
-            )
+        var snapshots: [SourceWindowSnapshot] = []
+        WindowListReader.forEachWindow(options: [.optionOnScreenOnly, .excludeDesktopElements]) { entry in
+            guard entry.layer == 0,
+                  entry.ownerPID == ownerPID,
+                  entry.alpha > 0.01,
+                  entry.frame.width > 60, entry.frame.height > 60 else {
+                return true
+            }
+            snapshots.append(SourceWindowSnapshot(
+                id: entry.windowID,
+                title: entry.title,
+                frame: entry.frame
+            ))
+            return true
         }
+        return snapshots
     }
 
     private static func physicalDisplayFrames() -> [CGRect] {
+        if Thread.isMainThread {
+            return MainActor.assumeIsolated { ScreenGeometryCache.shared.physicalDisplayFrames }
+        }
         let managedDisplayIDs = VirtualDisplayHost.activeDisplayIDs
         return NSScreen.screens.compactMap { screen -> CGRect? in
             guard let number = screen.deviceDescription[
@@ -1632,7 +1681,8 @@ final class CaptureSession: NSObject {
         of host: VirtualDisplayHost,
         positionNewDisplay: Bool
     ) async throws -> CGRect {
-        for attempt in 0..<10 {
+        let backoffNs: [UInt64] = [20_000_000, 30_000_000, 45_000_000, 70_000_000, 90_000_000]
+        for attempt in 0..<15 {
             if host.isGeometryRegistered {
                 if positionNewDisplay {
                     // Only the initial placement may mutate the arrangement. Re-anchors call this
@@ -1644,8 +1694,9 @@ final class CaptureSession: NSObject {
                 }
                 return host.bounds
             }
-            if attempt < 9 {
-                try? await Task.sleep(nanoseconds: 100_000_000)
+            if attempt < 14 {
+                let delay = backoffNs[min(attempt, backoffNs.count - 1)]
+                try? await Task.sleep(nanoseconds: delay)
             }
         }
         throw CaptureSessionError.virtualDisplayCreationFailed
@@ -1655,7 +1706,8 @@ final class CaptureSession: NSObject {
     /// topology lock until both PiPanel's registry and CoreGraphics stop reporting the overflow
     /// display, otherwise a queued startup can lease/read screens during the removal reflow.
     private static func waitForDisplayRemoval(_ displayID: CGDirectDisplayID) async {
-        for attempt in 0..<20 {
+        let backoffNs: [UInt64] = [25_000_000, 35_000_000, 50_000_000, 75_000_000, 100_000_000]
+        for attempt in 0..<24 {
             let isStillRegisteredByPiPanel = VirtualDisplayHost.activeDisplayIDs.contains(displayID)
             let bounds = CGDisplayBounds(displayID)
             if !isStillRegisteredByPiPanel,
@@ -1663,8 +1715,9 @@ final class CaptureSession: NSObject {
                 debugTrace("vdisplay pool: removal stabilized displayID=\(displayID) attempt=\(attempt)")
                 return
             }
-            if attempt < 19 {
-                try? await Task.sleep(nanoseconds: 100_000_000)
+            if attempt < 23 {
+                let delay = backoffNs[min(attempt, backoffNs.count - 1)]
+                try? await Task.sleep(nanoseconds: delay)
             }
         }
         debugTrace("vdisplay pool: removal wait timed out displayID=\(displayID) bounds=\(CGDisplayBounds(displayID))")
@@ -1682,9 +1735,11 @@ final class CaptureSession: NSObject {
         let uniqueHosts = hostsByDisplayID.values.sorted { $0.displayID < $1.displayID }
         var previousFrames = uniqueHosts.map(\.bounds)
         var stableSamples = 0
+        let backoffNs: [UInt64] = [25_000_000, 40_000_000, 60_000_000, 85_000_000]
 
-        for _ in 0..<15 {
-            try? await Task.sleep(nanoseconds: 100_000_000)
+        for attempt in 0..<18 {
+            let delay = backoffNs[min(attempt, backoffNs.count - 1)]
+            try? await Task.sleep(nanoseconds: delay)
             let currentFrames = uniqueHosts.map(\.bounds)
             let allRegistered = uniqueHosts.allSatisfy(\.isGeometryRegistered)
             let unchanged = zip(previousFrames, currentFrames).allSatisfy {
@@ -1713,13 +1768,15 @@ final class CaptureSession: NSObject {
     private static func waitForShareableDisplay(
         matching displayID: CGDirectDisplayID
     ) async throws -> (display: SCDisplay, content: SCShareableContent) {
-        for attempt in 0..<20 {
+        let backoffNs: [UInt64] = [30_000_000, 60_000_000, 100_000_000, 180_000_000, 300_000_000]
+        for attempt in 0..<28 {
             let content = try await SCShareableContent.current
             if let match = content.displays.first(where: { $0.displayID == displayID }) {
                 return (match, content)
             }
-            if attempt < 19 {
-                try? await Task.sleep(nanoseconds: 500_000_000)
+            if attempt < 27 {
+                let delay = backoffNs[min(attempt, backoffNs.count - 1)]
+                try? await Task.sleep(nanoseconds: delay)
             }
         }
         throw CaptureSessionError.virtualDisplayNotVisibleToScreenCaptureKit
@@ -1901,7 +1958,7 @@ final class CaptureSession: NSObject {
     /// display; their lower edge is therefore absent from the stream. Mapping the visible PiP
     /// against that untrimmed AX height made the error grow toward the bottom of the panel and
     /// could turn RedNote's in-app fullscreen click into a hit on macOS window chrome.
-    func currentCapturedContentFrame() -> CGRect? {
+    func currentCapturedContentFrame(readLiveFrame: Bool = true) -> CGRect? {
         guard let host = virtualDisplayHost else { return nil }
 
         let displaySize: CGSize
@@ -1911,7 +1968,7 @@ final class CaptureSession: NSObject {
             localWindowRect = framedRect
         } else {
             displaySize = host.bounds.size
-            if let axWindow, let liveFrame = AXWindowLocator.frame(of: axWindow) {
+            if readLiveFrame, let axWindow, let liveFrame = AXWindowLocator.frame(of: axWindow) {
                 localWindowRect = CGRect(
                     x: liveFrame.minX - host.bounds.minX,
                     y: liveFrame.minY - host.bounds.minY,
@@ -1938,6 +1995,11 @@ final class CaptureSession: NSObject {
         guard let host = virtualDisplayHost else { return framedRect.size }
         let displaySize = isSourceNativeFullScreen ? host.captureCanvasSize : host.bounds.size
         return Self.captureSourceRect(for: framedRect, displaySize: displaySize).size
+    }
+
+    private func refreshCachedContentSize() {
+        let size = currentCapturedContentSize()
+        cachedContentSizeLock.withLock { $0 = size }
     }
 
     /// Identity check used by PiPSessionManager's virtual-display intrusion guard. Comparing the
@@ -2080,7 +2142,7 @@ final class CaptureSession: NSObject {
         timer.schedule(deadline: .now() + 3, repeating: 3)
         timer.setEventHandler { [weak self] in
             guard let self else { return }
-            if Date().timeIntervalSince(self.lastFrameDate) > 3 {
+            if CACurrentMediaTime() - self.lastFrameMediaTime > 3 {
                 PiPanelLogger.capture.warning("No frames received for 3s+ for window \(self.windowInfo.id)")
             }
         }
@@ -2093,18 +2155,16 @@ extension CaptureSession: SCStreamOutput {
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
         guard type == .screen, sampleBuffer.isValid else { return }
 
-        guard let attachmentsArray = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
-              let statusRaw = attachmentsArray.first?[.status] as? Int,
-              let status = SCFrameStatus(rawValue: statusRaw),
-              status == .complete else {
+        guard let metadata = CMSampleBufferAttachmentReader.screenFrameMetadata(from: sampleBuffer),
+              metadata.status == .complete else {
             return
         }
 
-        lastFrameDate = Date()
-        let nativeSize = currentCapturedContentSize()
+        lastFrameMediaTime = CACurrentMediaTime()
+        let cachedSize = cachedContentSizeLock.withLock { $0 }
         framePresenter.submit(
             sampleBuffer,
-            nativeSize: nativeSize.width > 0 ? nativeSize : windowInfo.frame.size
+            nativeSize: cachedSize.width > 0 ? cachedSize : windowInfo.frame.size
         )
     }
 }

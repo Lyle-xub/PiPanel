@@ -23,13 +23,18 @@ final class WindowCornerPiPController {
         static let fanExtent: CGFloat = 132
         static let buttonOutsideReach: CGFloat = 24
         static let probeInterval: TimeInterval = 0.06
+        static let safeInteriorCacheLifetime: TimeInterval = 0.25
     }
 
     private let overlay = WindowCornerPiPOverlay()
     private var globalMoveMonitor: Any?
     private var localMoveMonitor: Any?
+    private var appActivationObserver: NSObjectProtocol?
+    private var screenParamsObserver: NSObjectProtocol?
     private var currentCandidate: Candidate?
     private var lastProbeTime: TimeInterval = 0
+    private var cachedNonCornerSafeRect: CGRect?
+    private var cachedNonCornerSafeRectExpiry: TimeInterval = 0
     private var activationTask: Task<Void, Never>?
 
     init() {
@@ -41,13 +46,35 @@ final class WindowCornerPiPController {
     func start() {
         guard globalMoveMonitor == nil else { return }
         globalMoveMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged]) { [weak self] _ in
-            Task { @MainActor in self?.pointerDidMove() }
+            MainActor.assumeIsolated {
+                self?.pointerDidMove()
+            }
         }
         // Global monitors do not receive events delivered to this app's tiny button panel. A local
         // monitor keeps the fan visible while crossing onto the button and hides it on exit.
         localMoveMonitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged]) { [weak self] event in
-            Task { @MainActor in self?.pointerDidMove() }
+            MainActor.assumeIsolated {
+                self?.pointerDidMove()
+            }
             return event
+        }
+        appActivationObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.invalidateSpatialCache()
+            }
+        }
+        screenParamsObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.invalidateSpatialCache()
+            }
         }
         PiPanelLogger.interaction.debug("WindowCornerPiPController started")
     }
@@ -55,12 +82,22 @@ final class WindowCornerPiPController {
     func stop() {
         if let globalMoveMonitor { NSEvent.removeMonitor(globalMoveMonitor) }
         if let localMoveMonitor { NSEvent.removeMonitor(localMoveMonitor) }
+        if let appActivationObserver { NSWorkspace.shared.notificationCenter.removeObserver(appActivationObserver) }
+        if let screenParamsObserver { NotificationCenter.default.removeObserver(screenParamsObserver) }
         globalMoveMonitor = nil
         localMoveMonitor = nil
+        appActivationObserver = nil
+        screenParamsObserver = nil
         activationTask?.cancel()
         activationTask = nil
         currentCandidate = nil
+        invalidateSpatialCache()
         overlay.hideImmediately()
+    }
+
+    private func invalidateSpatialCache() {
+        cachedNonCornerSafeRect = nil
+        cachedNonCornerSafeRectExpiry = 0
     }
 
     private func pointerDidMove() {
@@ -69,23 +106,38 @@ final class WindowCornerPiPController {
             return
         }
 
-        let point = Self.quartzPoint(from: NSEvent.mouseLocation)
+        let point = ScreenGeometryCache.shared.quartzPoint(fromAppKitPoint: NSEvent.mouseLocation)
         if let currentCandidate,
            Self.retentionRect(for: currentCandidate.frame).contains(point) {
             overlay.show(atTopRightOf: currentCandidate.frame)
             return
         }
 
-        let now = ProcessInfo.processInfo.systemUptime
+        let now = CACurrentMediaTime()
+        if currentCandidate == nil,
+           let safeRect = cachedNonCornerSafeRect,
+           now < cachedNonCornerSafeRectExpiry,
+           safeRect.contains(point) {
+            return
+        }
+
         guard now - lastProbeTime >= Constants.probeInterval else { return }
         lastProbeTime = now
 
-        guard let candidate = Self.frontmostCandidate(at: point) else {
+        let physicalFrames = ScreenGeometryCache.shared.physicalDisplayFrames
+        switch Self.probePointer(at: point, physicalFrames: physicalFrames) {
+        case .candidate(let candidate):
+            cachedNonCornerSafeRect = nil
+            currentCandidate = candidate
+            overlay.show(atTopRightOf: candidate.frame)
+        case .nonCornerSafeInterior(let safeRect):
+            cachedNonCornerSafeRect = safeRect
+            cachedNonCornerSafeRectExpiry = now + Constants.safeInteriorCacheLifetime
             clearCandidate()
-            return
+        case .none:
+            cachedNonCornerSafeRect = nil
+            clearCandidate()
         }
-        currentCandidate = candidate
-        overlay.show(atTopRightOf: candidate.frame)
     }
 
     private func clearCandidate() {
@@ -114,6 +166,16 @@ final class WindowCornerPiPController {
                 // snapshot and uses the same Quartz space. Preserve it so panel placement follows
                 // the source monitor even immediately after the window crossed displays.
                 window.frame = candidate.frame
+                let physicalFrames = ScreenGeometryCache.shared.physicalDisplayFrames
+                let isAXFullScreen = AXWindowLocator.locate(window).map { AXWindowLocator.isFullScreen($0) } ?? false
+                if FullscreenWindowPolicy.shouldBlockGestureActivation(
+                    isAXFullScreen: isAXFullScreen,
+                    windowFrame: window.frame,
+                    physicalFrames: physicalFrames
+                ) {
+                    PiPanelLogger.interaction.debug("Corner switch: skipped fullscreen window \(candidate.windowID)")
+                    return
+                }
                 PiPanelLogger.interaction.debug("Corner switch: starting PiP session for \(window.title)")
                 onRequestPiP?(window)
             } catch {
@@ -122,37 +184,80 @@ final class WindowCornerPiPController {
         }
     }
 
-    /// CGWindowListCopyWindowInfo is ordered front-to-back. Stop at the first layer-zero window
-    /// containing the pointer: if its corner is not being hovered, an obscured window underneath
-    /// must not reveal a switch through it.
-    private static func frontmostCandidate(at point: CGPoint) -> Candidate? {
-        guard let rawWindows = CGWindowListCopyWindowInfo(
-            [.optionOnScreenOnly, .excludeDesktopElements],
-            kCGNullWindowID
-        ) as? [[String: Any]] else { return nil }
+    private enum ProbeResult {
+        case candidate(Candidate)
+        case nonCornerSafeInterior(CGRect)
+        case none
+    }
 
+    /// Zero-bridging scan of `CGWindowListCopyWindowInfo` ordered front-to-back. Stops at the first
+    /// layer-0 window covering `point`, excludes native/borderless fullscreen windows, and returns
+    /// an interior safe rect when the pointer is clearly away from the top-right hot zone so
+    /// subsequent mouse moves avoid WindowServer IPC entirely.
+    private static func probePointer(at point: CGPoint, physicalFrames: [CGRect]) -> ProbeResult {
         let ownPID = ProcessInfo.processInfo.processIdentifier
-        for window in rawWindows {
-            guard (window[kCGWindowLayer as String] as? NSNumber)?.intValue == 0,
-                  let ownerPID = (window[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
-                  ownerPID != ownPID,
-                  let windowID = (window[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
-                  let boundsDictionary = window[kCGWindowBounds as String] as? NSDictionary,
-                  let frame = CGRect(dictionaryRepresentation: boundsDictionary as CFDictionary),
-                  frame.width > 60, frame.height > 60,
-                  ((window[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1) > 0.01,
-                  frame.contains(point) else { continue }
+        var result: ProbeResult = .none
 
+        WindowListReader.forEachWindow(options: [.optionOnScreenOnly, .excludeDesktopElements]) { entry in
+            guard entry.layer == 0,
+                  entry.ownerPID != ownPID,
+                  entry.alpha > 0.01,
+                  entry.frame.width > 60, entry.frame.height > 60,
+                  entry.frame.contains(point) else {
+                return true
+            }
+
+            let frame = entry.frame
+            // Fullscreen apps cannot be moved onto a virtual display without exiting their Space;
+            // never reveal the corner trigger on them.
+            if FullscreenWindowPolicy.isBorderlessFullscreen(
+                windowFrame: frame,
+                physicalFrames: physicalFrames
+            ) {
+                result = .nonCornerSafeInterior(frame)
+                return false
+            }
+
+            let hotWidth = min(Constants.hotEdge, frame.width)
+            let hotHeight = min(Constants.hotEdge, frame.height)
             let hotRect = CGRect(
-                x: frame.maxX - min(Constants.hotEdge, frame.width),
+                x: frame.maxX - hotWidth,
                 y: frame.minY,
-                width: min(Constants.hotEdge, frame.width),
-                height: min(Constants.hotEdge, frame.height)
+                width: hotWidth,
+                height: hotHeight
             )
-            guard hotRect.contains(point) else { return nil }
-            return Candidate(windowID: CGWindowID(windowID), ownerPID: ownerPID, frame: frame)
+            guard hotRect.contains(point) else {
+                // Build a conservative safe interior rect that stays outside the top-right hot zone.
+                let safeInset = Constants.hotEdge + 12
+                if frame.width > safeInset * 2 && frame.height > safeInset * 2 {
+                    let interior = CGRect(
+                        x: frame.minX + 8,
+                        y: frame.minY + safeInset,
+                        width: frame.width - safeInset - 8,
+                        height: frame.height - safeInset - 8
+                    )
+                    if interior.contains(point) {
+                        result = .nonCornerSafeInterior(interior)
+                    }
+                }
+                return false
+            }
+
+            // Only query AX fullscreen when the pointer actually reaches the top-right corner.
+            if let axWindow = AXWindowLocator.locate(
+                ownerPID: entry.ownerPID,
+                approximateFrame: frame,
+                title: entry.title
+            ), AXWindowLocator.isFullScreen(axWindow) {
+                result = .none
+                return false
+            }
+
+            result = .candidate(Candidate(windowID: entry.windowID, ownerPID: entry.ownerPID, frame: frame))
+            return false
         }
-        return nil
+
+        return result
     }
 
     private static func retentionRect(for frame: CGRect) -> CGRect {
@@ -161,14 +266,6 @@ final class WindowCornerPiPController {
             y: frame.minY - Constants.buttonOutsideReach,
             width: min(Constants.fanExtent, frame.width) + Constants.buttonOutsideReach,
             height: min(Constants.fanExtent, frame.height) + Constants.buttonOutsideReach
-        )
-    }
-
-    private static func quartzPoint(from appKitPoint: CGPoint) -> CGPoint {
-        let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
-        return CoordinateTranslator.quartzPoint(
-            fromAppKitPoint: appKitPoint,
-            primaryScreenHeight: primaryHeight
         )
     }
 }
@@ -228,9 +325,10 @@ private final class WindowCornerPiPOverlay {
         fanPanel.orderFrontRegardless()
         buttonPanel.orderFrontRegardless()
         fanView.restartLightAnimation()
+        buttonView.playRevealSpring()
         NSAnimationContext.runAnimationGroup { context in
-            context.duration = 0.16
-            context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            context.duration = 0.18
+            context.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
             fanPanel.animator().alphaValue = 1
             buttonPanel.animator().alphaValue = 1
         }
@@ -242,12 +340,12 @@ private final class WindowCornerPiPOverlay {
         animationGeneration += 1
         let generation = animationGeneration
         NSAnimationContext.runAnimationGroup { context in
-            context.duration = 0.13
-            context.timingFunction = CAMediaTimingFunction(name: .easeIn)
+            context.duration = 0.14
+            context.timingFunction = CAMediaTimingFunction(controlPoints: 0.4, 0.0, 1.0, 1.0)
             fanPanel.animator().alphaValue = 0
             buttonPanel.animator().alphaValue = 0
         } completionHandler: { [weak self] in
-            Task { @MainActor in
+            MainActor.assumeIsolated {
                 guard let self, self.animationGeneration == generation, !self.isVisible else { return }
                 self.fanPanel.orderOut(nil)
                 self.buttonPanel.orderOut(nil)
@@ -285,11 +383,7 @@ private final class WindowCornerPiPOverlay {
 
     /// Converts a Quartz top-left-origin rectangle into AppKit's bottom-left-origin global space.
     private static func appKitFrame(fromQuartzFrame frame: CGRect) -> CGRect {
-        let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
-        return CoordinateTranslator.appKitFrame(
-            fromQuartzFrame: frame,
-            primaryScreenHeight: primaryHeight
-        )
+        ScreenGeometryCache.shared.appKitFrame(fromQuartzFrame: frame)
     }
 }
 
@@ -441,10 +535,35 @@ private final class CornerPiPButtonView: NSView {
         if shouldActivate { onActivate?() }
     }
 
+    func playRevealSpring() {
+        guard let layer else { return }
+        layer.removeAnimation(forKey: "cornerButtonReveal")
+        let spring = CASpringAnimation(keyPath: "transform")
+        spring.fromValue = CATransform3DMakeScale(0.76, 0.76, 1)
+        spring.toValue = CATransform3DIdentity
+        spring.mass = 0.85
+        spring.stiffness = 420
+        spring.damping = 24
+        spring.duration = min(spring.settlingDuration, 0.28)
+        layer.add(spring, forKey: "cornerButtonReveal")
+    }
+
     private func setPressedAppearance(_ pressed: Bool) {
+        if let layer {
+            let targetScale: CGFloat = pressed ? 0.90 : 1.0
+            let anim = CASpringAnimation(keyPath: "transform")
+            anim.fromValue = layer.presentation()?.transform ?? layer.transform
+            anim.toValue = CATransform3DMakeScale(targetScale, targetScale, 1)
+            anim.mass = 0.7
+            anim.stiffness = 520
+            anim.damping = 26
+            anim.duration = min(anim.settlingDuration, 0.2)
+            layer.transform = CATransform3DMakeScale(targetScale, targetScale, 1)
+            layer.add(anim, forKey: "cornerButtonPress")
+        }
         NSAnimationContext.runAnimationGroup { context in
             context.duration = 0.08
-            animator().alphaValue = pressed ? 0.72 : 1
+            animator().alphaValue = pressed ? 0.78 : 1
         }
     }
 

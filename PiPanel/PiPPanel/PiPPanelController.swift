@@ -3,7 +3,7 @@ import CoreMedia
 
 @MainActor
 protocol PiPPanelControllerDelegate: AnyObject {
-    func pipPanelControllerDidRequestClose(_ controller: PiPPanelController)
+    func pipPanelControllerDidRequestClose(_ controller: PiPPanelController, animated: Bool)
 }
 
 /// NSPanel defaults canBecomeKey to false for borderless windows — we need it true so the panel
@@ -76,8 +76,17 @@ final class PiPPanelController: NSObject {
     private var playbackControlsObserverId: UUID?
     private var hasMatchingVideoPlayback = false
     private var lastReportedPresentationDisplayMaximumFPS: Int?
+    private var liveAnimationGeneration = 0
+    private var isClosed = false
+    var entranceTransitionToken: WindowTransitionAnimator.Token?
 
-    init(initialFrame: NSRect, nativeSize: CGSize, windowTitle: String, sourceBundleIdentifier: String?) {
+    init(
+        initialFrame: NSRect,
+        nativeSize: CGSize,
+        windowTitle: String,
+        sourceBundleIdentifier: String?,
+        deferEntrancePresentation: Bool = false
+    ) {
         self.sourceBundleIdentifier = sourceBundleIdentifier
         self.sourceWindowTitle = windowTitle
         self.isMusicApp = WindowEnumerator.isKnownMusicApp(bundleIdentifier: sourceBundleIdentifier)
@@ -163,33 +172,71 @@ final class PiPPanelController: NSObject {
             }
         }
 
-        animateEntrance(to: initialFrame)
+        if deferEntrancePresentation {
+            panel.setFrame(initialFrame, display: false)
+            panel.alphaValue = 0
+            panel.ignoresMouseEvents = true
+        } else {
+            animateEntrance(to: initialFrame)
+        }
     }
 
-    /// Pops the panel in by sliding it from off past the right edge of its screen to
-    /// `finalFrame` — chosen over animating anything about the real source window (tried:
-    /// shrinking/translating/fading it via a burst of manual Accessibility frame/alpha updates —
-    /// reverted, since each step is a real IPC round-trip to a different process rather than a
-    /// GPU-composited animation, and was visibly janky). Sliding the panel is our own NSView/
-    /// CALayer being animated by AppKit directly, so it's smooth regardless of what the source
-    /// app is doing. Finishes with a one-shot ripple flourish on the video view itself (see
-    /// PiPVideoLayerView.playAppearRipple).
-    private func animateEntrance(to finalFrame: NSRect) {
-        let screen = NSScreen.screens.first { $0.frame.intersects(finalFrame) } ?? NSScreen.main
-        let offscreenX = (screen?.frame.maxX ?? finalFrame.maxX) + finalFrame.width
-        let startFrame = NSRect(x: offscreenX, y: finalFrame.origin.y, width: finalFrame.width, height: finalFrame.height)
+    /// Reveals the real floating panel in one CoreAnimation transaction as `WindowTransitionAnimator`
+    /// finishes morphing the source window into `panel.frame`.
+    func presentAfterHeroTransition() {
+        guard !isClosed else { return }
+        entranceTransitionToken = nil
+        if isCurrentlyHidden { return }
+        panel.ignoresMouseEvents = false
+        panel.alphaValue = CGFloat(SettingsStore.shared.panelOpacity)
+        panel.orderFrontRegardless()
+        videoView.markHeroTransitionCompleted()
+        videoView.playAppearRipple()
+    }
 
-        panel.setFrame(startFrame, display: false)
+    /// Returns a crisp snapshot for the closing reverse-morph animation.
+    func snapshotForExitTransition() -> CGImage? {
+        videoView.latestPresentedImage()
+    }
+
+    /// Fallback silky spring corner entrance used when a source-to-PiP hero morph is not
+    /// applicable (e.g. Reduce Motion or off-screen source). Uses pure GPU layer transforms rather
+    /// than sliding an empty window across the screen.
+    private func animateEntrance(to finalFrame: NSRect) {
+        let corner = SettingsStore.shared.defaultStackingCorner
+        let dx: CGFloat = corner.isLeading ? -18 : 18
+        let dy: CGFloat = corner.isTop ? 14 : -14
+        let startTransform = CATransform3DConcat(
+            CATransform3DMakeScale(0.88, 0.88, 1),
+            CATransform3DMakeTranslation(dx, dy, 0)
+        )
+
+        panel.setFrame(finalFrame, display: true)
         panel.alphaValue = 0
         panel.orderFrontRegardless()
 
+        if !WindowTransitionAnimator.shouldReduceMotion, let layer = videoView.layer {
+            layer.removeAnimation(forKey: "fallbackEntrance")
+            layer.transform = CATransform3DIdentity
+            let spring = CASpringAnimation(keyPath: "transform")
+            spring.fromValue = startTransform
+            spring.toValue = CATransform3DIdentity
+            spring.mass = 1.0
+            spring.stiffness = 320
+            spring.damping = 28
+            spring.duration = min(spring.settlingDuration, 0.36)
+            layer.add(spring, forKey: "fallbackEntrance")
+        }
+
         NSAnimationContext.runAnimationGroup({ context in
-            context.duration = 0.32
-            context.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            panel.animator().setFrame(finalFrame, display: true)
+            context.duration = 0.24
+            context.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
             panel.animator().alphaValue = CGFloat(SettingsStore.shared.panelOpacity)
         }, completionHandler: { [weak self] in
-            self?.videoView.playAppearRipple()
+            MainActor.assumeIsolated {
+                guard let self, !self.isClosed else { return }
+                self.videoView.playAppearRipple()
+            }
         })
     }
 
@@ -199,32 +246,78 @@ final class PiPPanelController: NSObject {
     /// on top of the drag gesture that triggered it. Both the panel and the close target now leave
     /// immediately, in that order, as soon as the drop is confirmed.
     func close() {
+        isClosed = true
+        liveAnimationGeneration &+= 1
+        entranceTransitionToken?.cancel()
+        entranceTransitionToken = nil
         if let playbackControlsObserverId {
             NowPlayingMonitor.shared.removeObserver(playbackControlsObserverId)
         }
         playbackControlsObserverId = nil
+        panel.ignoresMouseEvents = true
+        panel.alphaValue = 0
         panel.orderOut(nil)
     }
 
-    /// Fades the panel in/out — used when the source app becomes frontmost (M3): showing a
-    /// thumbnail of the window the user is already looking at directly is pointless, so it
-    /// hides itself until they switch away again. ignoresMouseEvents keeps a hidden (alpha 0)
-    /// panel from swallowing clicks meant for whatever's actually behind it.
+    /// Fades and subtly scales the panel in/out — used when the source app becomes frontmost (M3).
+    /// Generation-guarded so rapid Cmd+Tab switching can never leave a live panel stuck hidden.
     func setLive(_ live: Bool, animated: Bool = true) {
+        guard !isClosed else { return }
         debugTrace("live: setLive(\(live)) called, panel currently alphaValue=\(panel.alphaValue) frame=\(panel.frame)")
         isCurrentlyHidden = !live
+        liveAnimationGeneration &+= 1
+        let generation = liveAnimationGeneration
         panel.ignoresMouseEvents = !live
         if live { panel.orderFrontRegardless() }
         let targetAlpha = live ? CGFloat(SettingsStore.shared.panelOpacity) : 0
-        let applyAlpha = { self.panel.animator().alphaValue = targetAlpha }
-        guard animated else {
+        guard animated, !WindowTransitionAnimator.shouldReduceMotion else {
+            videoView.layer?.removeAnimation(forKey: "liveScale")
+            videoView.layer?.transform = CATransform3DIdentity
             panel.alphaValue = targetAlpha
+            if !live { panel.orderOut(nil) }
             return
         }
-        NSAnimationContext.runAnimationGroup { context in
-            context.duration = 0.2
-            applyAlpha()
+
+        if let layer = videoView.layer {
+            layer.removeAnimation(forKey: "liveScale")
+            let fromTransform = live
+                ? CATransform3DMakeScale(0.94, 0.94, 1)
+                : (layer.presentation()?.transform ?? CATransform3DIdentity)
+            let toTransform = live
+                ? CATransform3DIdentity
+                : CATransform3DMakeScale(0.94, 0.94, 1)
+            layer.transform = toTransform
+            if live {
+                let spring = CASpringAnimation(keyPath: "transform")
+                spring.fromValue = fromTransform
+                spring.toValue = toTransform
+                spring.mass = 0.9
+                spring.stiffness = 380
+                spring.damping = 28
+                spring.duration = min(spring.settlingDuration, 0.28)
+                layer.add(spring, forKey: "liveScale")
+            } else {
+                let anim = CABasicAnimation(keyPath: "transform")
+                anim.fromValue = fromTransform
+                anim.toValue = toTransform
+                anim.duration = 0.18
+                anim.timingFunction = CAMediaTimingFunction(controlPoints: 0.4, 0.0, 1.0, 1.0)
+                layer.add(anim, forKey: "liveScale")
+            }
         }
+
+        NSAnimationContext.runAnimationGroup({ context in
+            context.duration = live ? 0.22 : 0.18
+            context.timingFunction = live
+                ? CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
+                : CAMediaTimingFunction(controlPoints: 0.4, 0.0, 1.0, 1.0)
+            panel.animator().alphaValue = targetAlpha
+        }, completionHandler: { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, !self.isClosed, self.liveAnimationGeneration == generation, !live else { return }
+                self.panel.orderOut(nil)
+            }
+        })
     }
 
     func enqueue(_ sampleBuffer: CMSampleBuffer, nativeSize: CGSize) {
@@ -380,11 +473,11 @@ extension PiPPanelController: PiPVideoLayerViewDelegate {
     }
 
     func videoViewDidRequestCloseByDragging(_ view: PiPVideoLayerView) {
-        delegate?.pipPanelControllerDidRequestClose(self)
+        delegate?.pipPanelControllerDidRequestClose(self, animated: false)
     }
 
     func videoViewDidRequestClose(_ view: PiPVideoLayerView) {
-        delegate?.pipPanelControllerDidRequestClose(self)
+        delegate?.pipPanelControllerDidRequestClose(self, animated: true)
     }
 
     func videoView(_ view: PiPVideoLayerView, didRequestMusicCommand command: PiPMusicControlsBar.Command) {

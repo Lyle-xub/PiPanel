@@ -36,6 +36,8 @@ final class NowPlayingMonitor {
     private var process: Process?
     private var stdoutPipe: Pipe?
     private var lineBuffer = Data()
+    private var lineBufferReadOffset = 0
+    private static let isoDateFormatter = ISO8601DateFormatter()
 
     private init() {}
 
@@ -91,7 +93,8 @@ final class NowPlayingMonitor {
         process?.terminate()
         process = nil
         stdoutPipe = nil
-        lineBuffer.removeAll()
+        lineBuffer.removeAll(keepingCapacity: false)
+        lineBufferReadOffset = 0
         current = nil
     }
 
@@ -154,11 +157,18 @@ final class NowPlayingMonitor {
 
     private func consume(_ data: Data) {
         lineBuffer.append(data)
-        while let newlineIndex = lineBuffer.firstIndex(of: 0x0A) {
-            let lineData = lineBuffer[lineBuffer.startIndex..<newlineIndex]
-            lineBuffer.removeSubrange(lineBuffer.startIndex...newlineIndex)
-            guard !lineData.isEmpty else { continue }
-            handle(Data(lineData))
+        while let newlineIndex = lineBuffer[lineBufferReadOffset...].firstIndex(of: 0x0A) {
+            let start = lineBufferReadOffset
+            lineBufferReadOffset = newlineIndex + 1
+            guard newlineIndex > start else { continue }
+            handle(Data(lineBuffer[start..<newlineIndex]))
+        }
+        if lineBufferReadOffset >= lineBuffer.count {
+            lineBuffer.removeAll(keepingCapacity: true)
+            lineBufferReadOffset = 0
+        } else if lineBufferReadOffset > 4096 {
+            lineBuffer.removeSubrange(0..<lineBufferReadOffset)
+            lineBufferReadOffset = 0
         }
     }
 
@@ -189,7 +199,7 @@ final class NowPlayingMonitor {
         if let value = payload["duration"] as? Double { info.duration = value }
         if let value = payload["elapsedTime"] as? Double { info.elapsedTime = value }
         if let value = payload["timestamp"] as? String {
-            info.timestamp = ISO8601DateFormatter().date(from: value)
+            info.timestamp = isoDateFormatter.date(from: value)
         }
         if let value = payload["artworkData"] as? String {
             info.artworkData = Data(base64Encoded: value)

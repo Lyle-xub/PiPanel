@@ -75,9 +75,21 @@ final class CloseDropZoneOverlay {
         panel.orderFrontRegardless()
         isVisible = true
 
+        if !WindowTransitionAnimator.shouldReduceMotion, let containerLayer = containerView?.layer {
+            let pop = CASpringAnimation(keyPath: "transform")
+            pop.fromValue = Self.centeredScaleTransform(0.82)
+            pop.toValue = CATransform3DIdentity
+            pop.mass = 0.85
+            pop.stiffness = 420
+            pop.damping = 26
+            pop.duration = min(pop.settlingDuration, 0.28)
+            containerLayer.transform = CATransform3DIdentity
+            containerLayer.add(pop, forKey: "dropZonePopIn")
+        }
+
         NSAnimationContext.runAnimationGroup { context in
-            context.duration = 0.14
-            context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            context.duration = 0.16
+            context.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
             panel.animator().alphaValue = 1
         }
     }
@@ -93,39 +105,47 @@ final class CloseDropZoneOverlay {
         resetVisualState()
     }
 
-    /// Animates just two compositor properties: the glass circle's transform and the tint's
-    /// opacity. No NSWindow frame change, visual-effect resize, mask rebuild, or view layout occurs
-    /// while the mouse is moving.
+    /// Animates just two compositor properties: the glass circle's centered transform and the
+    /// tint's opacity. No NSWindow frame change, visual-effect resize, mask rebuild, or view
+    /// layout occurs while the mouse is moving.
     func setHighlighted(_ highlighted: Bool) {
         guard highlighted != isHighlighted, isVisible,
               let containerLayer = containerView?.layer,
               let tintLayer = tintView?.layer else { return }
         isHighlighted = highlighted
 
-        let scale = highlighted ? Self.highlightedScale : 1
-        let currentScale = containerLayer.presentation()?.value(forKeyPath: "transform.scale")
-            ?? containerLayer.value(forKeyPath: "transform.scale")
+        let targetTransform = highlighted ? Self.centeredScaleTransform(Self.highlightedScale) : CATransform3DIdentity
+        let currentTransform = containerLayer.presentation()?.transform ?? containerLayer.transform
         let currentTintOpacity = tintLayer.presentation()?.opacity ?? tintLayer.opacity
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        containerLayer.setValue(scale, forKeyPath: "transform.scale")
+        containerLayer.transform = targetTransform
         tintLayer.opacity = highlighted ? 1 : 0
         CATransaction.commit()
 
-        let scaleAnimation = CABasicAnimation(keyPath: "transform.scale")
-        scaleAnimation.fromValue = currentScale
-        scaleAnimation.toValue = scale
-        scaleAnimation.duration = highlighted ? 0.17 : 0.14
-        scaleAnimation.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        let scaleAnimation = CASpringAnimation(keyPath: "transform")
+        scaleAnimation.fromValue = currentTransform
+        scaleAnimation.toValue = targetTransform
+        scaleAnimation.mass = 0.8
+        scaleAnimation.stiffness = highlighted ? 400 : 340
+        scaleAnimation.damping = highlighted ? 22 : 26
+        scaleAnimation.duration = min(scaleAnimation.settlingDuration, 0.28)
         containerLayer.add(scaleAnimation, forKey: "dropZoneHighlightScale")
 
         let tintAnimation = CABasicAnimation(keyPath: "opacity")
         tintAnimation.fromValue = currentTintOpacity
         tintAnimation.toValue = highlighted ? 1 : 0
-        tintAnimation.duration = 0.13
-        tintAnimation.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        tintAnimation.duration = 0.14
+        tintAnimation.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
         tintLayer.add(tintAnimation, forKey: "dropZoneHighlightTint")
+    }
+
+    private static func centeredScaleTransform(_ scale: CGFloat) -> CATransform3D {
+        let half = diameter / 2
+        var t = CATransform3DMakeTranslation(half, half, 0)
+        t = CATransform3DScale(t, scale, scale, 1)
+        return CATransform3DTranslate(t, -half, -half, 0)
     }
 
     private func resetVisualState() {
@@ -135,7 +155,7 @@ final class CloseDropZoneOverlay {
         tintLayer.removeAllAnimations()
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        containerLayer.setValue(CGFloat(1), forKeyPath: "transform.scale")
+        containerLayer.transform = CATransform3DIdentity
         tintLayer.opacity = 0
         CATransaction.commit()
     }

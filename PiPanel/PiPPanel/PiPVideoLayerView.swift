@@ -1,6 +1,8 @@
 import AppKit
 import AVFoundation
 import CoreMedia
+import CoreVideo
+import os
 
 /// A depth-one handoff between ScreenCaptureKit's sample queue and AppKit's main thread.
 ///
@@ -15,10 +17,13 @@ final class LatestVideoFramePresenter: @unchecked Sendable {
         let nativeSize: CGSize
     }
 
-    private let lock = NSLock()
-    private var pendingFrame: PendingFrame?
-    private var deliveryScheduled = false
-    private var isInvalidated = false
+    private struct State {
+        var pendingFrame: PendingFrame?
+        var deliveryScheduled = false
+        var isInvalidated = false
+    }
+
+    private let stateLock = OSAllocatedUnfairLock(initialState: State())
     private let presentOnMain: (CMSampleBuffer, CGSize) -> Void
 
     @MainActor
@@ -29,16 +34,15 @@ final class LatestVideoFramePresenter: @unchecked Sendable {
     }
 
     func submit(_ sampleBuffer: CMSampleBuffer, nativeSize: CGSize) {
-        lock.lock()
-        guard !isInvalidated else {
-            lock.unlock()
-            return
+        let shouldSchedule = stateLock.withLock { state -> Bool in
+            guard !state.isInvalidated else { return false }
+            state.pendingFrame = PendingFrame(sampleBuffer: sampleBuffer, nativeSize: nativeSize)
+            if !state.deliveryScheduled {
+                state.deliveryScheduled = true
+                return true
+            }
+            return false
         }
-        pendingFrame = PendingFrame(sampleBuffer: sampleBuffer, nativeSize: nativeSize)
-        let shouldSchedule = !deliveryScheduled
-        if shouldSchedule { deliveryScheduled = true }
-        lock.unlock()
-
         guard shouldSchedule else { return }
         DispatchQueue.main.async { [weak self] in
             self?.deliverLatestFrame()
@@ -46,21 +50,20 @@ final class LatestVideoFramePresenter: @unchecked Sendable {
     }
 
     func invalidate() {
-        lock.lock()
-        isInvalidated = true
-        pendingFrame = nil
-        lock.unlock()
+        stateLock.withLock { state in
+            state.isInvalidated = true
+            state.pendingFrame = nil
+        }
     }
 
     private func deliverLatestFrame() {
-        lock.lock()
-        let frame = pendingFrame
-        pendingFrame = nil
-        deliveryScheduled = false
-        let shouldPresent = !isInvalidated
-        lock.unlock()
-
-        guard shouldPresent, let frame else { return }
+        let frame = stateLock.withLock { state -> PendingFrame? in
+            let next = state.pendingFrame
+            state.pendingFrame = nil
+            state.deliveryScheduled = false
+            return state.isInvalidated ? nil : next
+        }
+        guard let frame else { return }
         presentOnMain(frame.sampleBuffer, frame.nativeSize)
     }
 }
@@ -203,9 +206,38 @@ final class PiPVideoLayerView: NSView {
         // light/dark appearance — this view's background is always black, so the indicator needs
         // to always be the light variant, not whichever one matches the system.
         indicator.appearance = NSAppearance(named: .darkAqua)
+        indicator.isHidden = true
+        indicator.alphaValue = 0
         return indicator
     }()
+    private let startupSnapshotLayer: CALayer = {
+        let layer = CALayer()
+        layer.contentsGravity = .resizeAspectFill
+        layer.minificationFilter = .trilinear
+        layer.magnificationFilter = .linear
+        layer.isHidden = true
+        layer.opacity = 0
+        return layer
+    }()
+    private var startupSnapshotImage: CGImage?
+    private var latestPixelBuffer: CVPixelBuffer?
+    private var deferredSpinnerWorkItem: DispatchWorkItem?
     private var hasShownFirstFrame = false
+
+    private enum AppliedCursor: Equatable {
+        case arrow
+        case openHand
+        case resizeLeftRight
+        case resizeUpDown
+    }
+    private var lastAppliedCursor: AppliedCursor?
+    private var cachedRingMaskLayer: CAShapeLayer?
+    private var lastRingMaskSize: CGSize = .zero
+    private var lastRingMaskWidth: CGFloat = -1
+    private var lastRingMaskRadius: CGFloat = -1
+    private var lastTitleLayoutText: String?
+    private var lastTitleLayoutEnabled: Bool?
+    private var lastTitleLayoutBoundsSize: CGSize = .zero
 
     /// Shown at the top of the panel, mirroring the source window's own title — see
     /// updateTitleLabel's doc comment for when it's actually visible.
@@ -277,13 +309,17 @@ final class PiPVideoLayerView: NSView {
         displayLayer.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
         layer?.addSublayer(displayLayer)
 
+        startupSnapshotLayer.frame = bounds
+        startupSnapshotLayer.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
+        layer?.addSublayer(startupSnapshotLayer)
+
         capturedCursorIndicator.frame = CGRect(origin: .zero, size: capturedCursorIndicator.image?.size ?? .zero)
         addSubview(capturedCursorIndicator)
 
         loadingIndicator.sizeToFit()
         addSubview(loadingIndicator)
         repositionLoadingIndicator()
-        loadingIndicator.startAnimation(nil)
+        scheduleDeferredLoadingIndicator()
 
         addSubview(titleLabel)
         updateTitleLabel()
@@ -308,11 +344,100 @@ final class PiPVideoLayerView: NSView {
         isMusicApp || (isVideoApp && isVideoPlaybackAvailable)
     }
 
+    /// Seeds the panel with the crisp pre-transition window snapshot so handing off from
+    /// `WindowTransitionAnimator` is visually seamless with zero black flash before the first
+    /// live ScreenCaptureKit frame arrives.
+    func seedStartupSnapshot(_ image: CGImage?) {
+        guard let image, !hasShownFirstFrame else { return }
+        startupSnapshotImage = image
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        startupSnapshotLayer.contents = image
+        startupSnapshotLayer.frame = bounds
+        startupSnapshotLayer.opacity = 1
+        startupSnapshotLayer.isHidden = false
+        CATransaction.commit()
+    }
+
+    /// Called once the hero morph completes and the real panel takes over on screen.
+    func markHeroTransitionCompleted() {
+        if hasShownFirstFrame {
+            dismissStartupSnapshot(animated: true)
+        }
+    }
+
+    /// Returns a crisp snapshot for the closing reverse-morph animation.
+    func latestPresentedImage() -> CGImage? {
+        if let image = WindowTransitionAnimator.makeImage(from: latestPixelBuffer) {
+            return image
+        }
+        return startupSnapshotImage
+    }
+
+    private func scheduleDeferredLoadingIndicator() {
+        deferredSpinnerWorkItem?.cancel()
+        let workItem = DispatchWorkItem { [weak self] in
+            guard let self, !self.hasShownFirstFrame else { return }
+            self.loadingIndicator.isHidden = false
+            self.loadingIndicator.startAnimation(nil)
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.18
+                self.loadingIndicator.animator().alphaValue = 1
+            }
+        }
+        deferredSpinnerWorkItem = workItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.55, execute: workItem)
+    }
+
+    private func dismissStartupSnapshot(animated: Bool) {
+        guard !startupSnapshotLayer.isHidden else { return }
+        guard animated else {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            startupSnapshotLayer.opacity = 0
+            startupSnapshotLayer.isHidden = true
+            startupSnapshotLayer.contents = nil
+            CATransaction.commit()
+            startupSnapshotImage = nil
+            return
+        }
+        CATransaction.begin()
+        CATransaction.setCompletionBlock { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.hasShownFirstFrame else { return }
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                self.startupSnapshotLayer.isHidden = true
+                self.startupSnapshotLayer.contents = nil
+                CATransaction.commit()
+                self.startupSnapshotImage = nil
+            }
+        }
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = startupSnapshotLayer.presentation()?.opacity ?? startupSnapshotLayer.opacity
+        fade.toValue = Float(0)
+        fade.duration = 0.18
+        fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        startupSnapshotLayer.opacity = 0
+        startupSnapshotLayer.add(fade, forKey: "startupSnapshotFade")
+        CATransaction.commit()
+    }
+
     /// Positions/shows the title label — a no-op (stays hidden) unless both panelTitleEnabled is
     /// on and titleText has actually been set to something. Sized to fit its text plus fixed
     /// padding, anchored top-center with a small margin from the panel's own top edge.
     private func updateTitleLabel() {
-        guard SettingsStore.shared.panelTitleEnabled, let titleText, !titleText.isEmpty else {
+        let enabled = SettingsStore.shared.panelTitleEnabled
+        guard enabled != lastTitleLayoutEnabled
+                || titleText != lastTitleLayoutText
+                || bounds.size != lastTitleLayoutBoundsSize else {
+            return
+        }
+        lastTitleLayoutEnabled = enabled
+        lastTitleLayoutText = titleText
+        lastTitleLayoutBoundsSize = bounds.size
+
+        guard enabled, let titleText, !titleText.isEmpty else {
             titleLabel.isHidden = true
             return
         }
@@ -404,6 +529,12 @@ final class PiPVideoLayerView: NSView {
     /// layer, a solid glow layer) only ever shows up as a border, never covering the content.
     private func ringMask(insetBy width: CGFloat) -> CAShapeLayer {
         let radius = layer?.cornerRadius ?? 0
+        if let cached = cachedRingMaskLayer,
+           bounds.size == lastRingMaskSize,
+           width == lastRingMaskWidth,
+           radius == lastRingMaskRadius {
+            return cached
+        }
         let outerPath = CGPath(roundedRect: bounds, cornerWidth: radius, cornerHeight: radius, transform: nil)
         let innerRect = bounds.insetBy(dx: width, dy: width)
         let innerRadius = max(radius - width, 0)
@@ -411,9 +542,13 @@ final class PiPVideoLayerView: NSView {
         let combined = CGMutablePath()
         combined.addPath(outerPath)
         combined.addPath(innerPath)
-        let mask = CAShapeLayer()
+        let mask = cachedRingMaskLayer ?? CAShapeLayer()
         mask.path = combined
         mask.fillRule = .evenOdd
+        cachedRingMaskLayer = mask
+        lastRingMaskSize = bounds.size
+        lastRingMaskWidth = width
+        lastRingMaskRadius = radius
         return mask
     }
 
@@ -435,13 +570,15 @@ final class PiPVideoLayerView: NSView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         displayLayer.frame = bounds
+        startupSnapshotLayer.frame = bounds
+        let borderWidth = CGFloat(SettingsStore.shared.panelBorderWidth)
         if let borderLayer {
             borderLayer.frame = bounds
-            borderLayer.mask = ringMask(insetBy: CGFloat(SettingsStore.shared.panelBorderWidth))
+            borderLayer.mask = ringMask(insetBy: borderWidth)
         }
         if let borderView {
             borderView.frame = bounds
-            borderView.layer?.mask = ringMask(insetBy: CGFloat(SettingsStore.shared.panelBorderWidth))
+            borderView.layer?.mask = ringMask(insetBy: borderWidth)
         }
         CATransaction.commit()
         updateTitleLabel()
@@ -519,20 +656,21 @@ final class PiPVideoLayerView: NSView {
             let hovering = point.y <= Self.musicControlsBarHoverZone
             setMusicControlsBarVisible(hovering)
             if hovering {
-                NSCursor.arrow.set()
+                applyCursorIfNeeded(.arrow)
                 return
             }
         }
 
         guard hasEnteredControlMode else {
-            NSCursor.openHand.set()
+            applyCursorIfNeeded(.openHand)
             return
         }
-        NSCursor.arrow.set()
+        applyCursorIfNeeded(.arrow)
         interactionDelegate?.videoView(self, didHoverContentAt: point)
     }
 
     override func mouseExited(with event: NSEvent) {
+        lastAppliedCursor = nil
         if canShowPlaybackControls {
             setMusicControlsBarVisible(false)
         }
@@ -544,19 +682,33 @@ final class PiPVideoLayerView: NSView {
         musicControlsBar.setVisible(visible, animated: true)
     }
 
+    private func applyCursorIfNeeded(_ cursor: AppliedCursor) {
+        guard lastAppliedCursor != cursor else { return }
+        lastAppliedCursor = cursor
+        switch cursor {
+        case .arrow: NSCursor.arrow.set()
+        case .openHand: NSCursor.openHand.set()
+        case .resizeLeftRight: NSCursor.resizeLeftRight.set()
+        case .resizeUpDown: NSCursor.resizeUpDown.set()
+        }
+    }
+
     /// AppKit only exposes horizontal/vertical resize cursors publicly (no diagonal one for
     /// corners) — a corner just prioritizes whichever axis has more room to matter, defaulting to
     /// horizontal, which is fine since either is a clear enough "you can resize here" signal.
     private func setResizeCursor(for edge: ResizeEdge) {
         if edge.contains(.left) || edge.contains(.right) {
-            NSCursor.resizeLeftRight.set()
+            applyCursorIfNeeded(.resizeLeftRight)
         } else if edge.contains(.top) || edge.contains(.bottom) {
-            NSCursor.resizeUpDown.set()
+            applyCursorIfNeeded(.resizeUpDown)
         }
     }
 
     func enqueue(_ sampleBuffer: CMSampleBuffer, nativeSize: CGSize) {
         self.nativeSize = nativeSize
+        if let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) {
+            latestPixelBuffer = pixelBuffer
+        }
         if displayLayer.status == .failed {
             displayLayer.flush()
         }
@@ -571,7 +723,10 @@ final class PiPVideoLayerView: NSView {
         displayLayer.enqueue(sampleBuffer)
         if !hasShownFirstFrame {
             hasShownFirstFrame = true
+            deferredSpinnerWorkItem?.cancel()
+            deferredSpinnerWorkItem = nil
             hideLoadingIndicator()
+            dismissStartupSnapshot(animated: true)
         }
     }
 
@@ -579,49 +734,46 @@ final class PiPVideoLayerView: NSView {
     /// spinner vanishes reads as a deliberate handoff rather than a jarring swap.
     private func hideLoadingIndicator() {
         loadingIndicator.stopAnimation(nil)
+        guard !loadingIndicator.isHidden else { return }
         NSAnimationContext.runAnimationGroup({ context in
-            context.duration = 0.2
+            context.duration = 0.16
             loadingIndicator.animator().alphaValue = 0
         }, completionHandler: { [weak loadingIndicator] in
             loadingIndicator?.isHidden = true
         })
     }
 
-    /// A one-shot ripple — a ring expanding from the center and fading out — played once the
-    /// panel finishes sliding into place (PiPPanelController.animateEntrance). Purely a CALayer
-    /// animation on this view's own layer, so unlike the real-window animation this replaced
-    /// (manually stepping another process's Accessibility frame/alpha at fixed intervals), it's
-    /// entirely GPU-composited by AppKit/CoreAnimation and stays smooth regardless of anything
-    /// else going on.
+    /// A one-shot ripple — a subtle ring expanding smoothly from the center and fading out —
+    /// played once the panel lands in place. Purely GPU-composited CoreAnimation.
     func playAppearRipple() {
         guard SettingsStore.shared.panelAppearRippleEnabled, let rootLayer = layer else { return }
-        let diameter = min(bounds.width, bounds.height) * 0.7
+        let diameter = min(bounds.width, bounds.height) * 0.72
         let ripple = CALayer()
         ripple.frame = CGRect(x: bounds.midX - diameter / 2, y: bounds.midY - diameter / 2, width: diameter, height: diameter)
         ripple.cornerRadius = diameter / 2
-        ripple.borderWidth = 2
-        ripple.borderColor = NSColor.white.cgColor
+        ripple.borderWidth = 1.5
+        ripple.borderColor = NSColor.white.withAlphaComponent(0.9).cgColor
         ripple.backgroundColor = NSColor.clear.cgColor
         ripple.opacity = 0
         rootLayer.addSublayer(ripple)
 
         let scale = CABasicAnimation(keyPath: "transform.scale")
-        scale.fromValue = 0.5
-        scale.toValue = 1.5
+        scale.fromValue = 0.65
+        scale.toValue = 1.48
 
         let opacity = CAKeyframeAnimation(keyPath: "opacity")
-        opacity.values = [0, 0.85, 0]
-        opacity.keyTimes = [0, 0.25, 1]
+        opacity.values = [0, 0.55, 0]
+        opacity.keyTimes = [0, 0.22, 1]
 
         let group = CAAnimationGroup()
         group.animations = [scale, opacity]
-        group.duration = 0.5
-        group.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        group.duration = 0.42
+        group.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
         group.isRemovedOnCompletion = false
         group.fillMode = .forwards
         ripple.add(group, forKey: "appearRipple")
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.55) { [weak ripple] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.46) { [weak ripple] in
             ripple?.removeFromSuperlayer()
         }
     }

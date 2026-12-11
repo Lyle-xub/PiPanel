@@ -7,17 +7,33 @@ import CoreGraphics
 private final class ActiveVirtualDisplayRegistry: @unchecked Sendable {
     private let lock = NSLock()
     private var displayIDs: Set<CGDirectDisplayID> = []
+    private var version: UInt64 = 0
 
     func insert(_ displayID: CGDirectDisplayID) {
         lock.lock()
         displayIDs.insert(displayID)
+        version &+= 1
         lock.unlock()
     }
 
     func remove(_ displayID: CGDirectDisplayID) {
         lock.lock()
         displayIDs.remove(displayID)
+        version &+= 1
         lock.unlock()
+    }
+
+    func bumpTopologyVersion() {
+        lock.lock()
+        version &+= 1
+        lock.unlock()
+    }
+
+    var currentTopologyVersion: UInt64 {
+        lock.lock()
+        let current = version
+        lock.unlock()
+        return current
     }
 
     func currentFrames() -> [CGDirectDisplayID: CGRect] {
@@ -56,6 +72,12 @@ final class VirtualDisplayHost {
     /// monitor must exclude this complete set rather than looking only at active PiP sessions.
     static var activeDisplayIDs: Set<CGDirectDisplayID> {
         activeVirtualDisplays.currentIDs()
+    }
+
+    /// Monotonically incremented whenever a virtual display is registered, removed, positioned, or
+    /// resized so `ScreenGeometryCache` invalidates immediately without polling.
+    static var topologyVersion: UInt64 {
+        activeVirtualDisplays.currentTopologyVersion
     }
 
     static func isManagedDisplay(_ screen: NSScreen) -> Bool {
@@ -480,6 +502,7 @@ final class VirtualDisplayHost {
             Int32(targetOrigin.y.rounded())
         )
         let completeResult = CGCompleteDisplayConfiguration(config, .forSession)
+        Self.activeVirtualDisplays.bumpTopologyVersion()
 
         let mainDisplayIDAfter = CGMainDisplayID()
         debugTrace("vdisplay: positionOutsideExistingDisplays displayID=\(displayID) physicalFrames=\(physicalFrames) managedFrames=\(managedFrames) topologySize=\(topologySize) targetOrigin=\(targetOrigin) originResult=\(originResult.rawValue) completeResult=\(completeResult.rawValue) postBounds=\(CGDisplayBounds(displayID)) mainDisplayIDBefore=\(mainDisplayIDBefore) mainDisplayIDAfter=\(mainDisplayIDAfter)")
@@ -655,6 +678,7 @@ final class VirtualDisplayHost {
         settings.hiDPI = Self.hiDPISetting
         guard virtualDisplay.apply(settings) else { return false }
         currentPixelSize = CGSize(width: pixelWidth, height: pixelHeight)
+        Self.activeVirtualDisplays.bumpTopologyVersion()
         return true
     }
 }
@@ -816,13 +840,15 @@ final class VirtualDisplayPool {
     }
 
     private func prepareNewHost(_ host: VirtualDisplayHost) async -> Bool {
-        for attempt in 0..<20 {
+        let backoffNs: [UInt64] = [20_000_000, 30_000_000, 40_000_000, 60_000_000, 80_000_000]
+        for attempt in 0..<26 {
             if host.isGeometryRegistered {
                 host.positionOutsideExistingDisplays()
                 return await waitForStableBounds(of: host)
             }
-            if attempt < 19 {
-                try? await Task.sleep(nanoseconds: 100_000_000)
+            if attempt < 25 {
+                let delay = backoffNs[min(attempt, backoffNs.count - 1)]
+                try? await Task.sleep(nanoseconds: delay)
             }
         }
         return false
@@ -831,8 +857,10 @@ final class VirtualDisplayPool {
     private func waitForStableBounds(of host: VirtualDisplayHost) async -> Bool {
         var previous = host.bounds
         var stableSamples = 0
-        for _ in 0..<15 {
-            try? await Task.sleep(nanoseconds: 100_000_000)
+        let backoffNs: [UInt64] = [20_000_000, 30_000_000, 40_000_000, 60_000_000, 80_000_000]
+        for attempt in 0..<18 {
+            let delay = backoffNs[min(attempt, backoffNs.count - 1)]
+            try? await Task.sleep(nanoseconds: delay)
             let current = host.bounds
             let unchanged = abs(previous.minX - current.minX) < 1
                 && abs(previous.minY - current.minY) < 1

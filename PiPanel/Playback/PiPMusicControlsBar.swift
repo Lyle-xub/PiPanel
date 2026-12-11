@@ -81,6 +81,7 @@ final class PiPMusicControlsBar: NSView {
     }
 
     private var isVisible = false
+    private var visibilityAnimationGeneration = 0
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -156,16 +157,56 @@ final class PiPMusicControlsBar: NSView {
     func setVisible(_ visible: Bool, animated: Bool) {
         guard visible != isVisible else { return }
         isVisible = visible
+        visibilityAnimationGeneration &+= 1
+        let generation = visibilityAnimationGeneration
         if visible { isHidden = false }
         guard animated else {
+            layer?.removeAnimation(forKey: "controlsSlide")
+            layer?.transform = CATransform3DIdentity
             alphaValue = visible ? 1 : 0
             if !visible { isHidden = true }
             return
         }
-        NSAnimationContext.runAnimationGroup({ [weak self] _ in
+
+        if let layer {
+            layer.removeAnimation(forKey: "controlsSlide")
+            let fromTransform = visible
+                ? CATransform3DConcat(CATransform3DMakeTranslation(0, -6, 0), CATransform3DMakeScale(0.92, 0.92, 1))
+                : (layer.presentation()?.transform ?? CATransform3DIdentity)
+            let toTransform = visible
+                ? CATransform3DIdentity
+                : CATransform3DConcat(CATransform3DMakeTranslation(0, -4, 0), CATransform3DMakeScale(0.95, 0.95, 1))
+            layer.transform = toTransform
+            if visible {
+                let spring = CASpringAnimation(keyPath: "transform")
+                spring.fromValue = fromTransform
+                spring.toValue = toTransform
+                spring.mass = 0.8
+                spring.stiffness = 400
+                spring.damping = 26
+                spring.duration = min(spring.settlingDuration, 0.26)
+                layer.add(spring, forKey: "controlsSlide")
+            } else {
+                let anim = CABasicAnimation(keyPath: "transform")
+                anim.fromValue = fromTransform
+                anim.toValue = toTransform
+                anim.duration = 0.14
+                anim.timingFunction = CAMediaTimingFunction(name: .easeIn)
+                layer.add(anim, forKey: "controlsSlide")
+            }
+        }
+
+        NSAnimationContext.runAnimationGroup({ [weak self] context in
+            context.duration = visible ? 0.18 : 0.13
+            context.timingFunction = visible
+                ? CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
+                : CAMediaTimingFunction(name: .easeIn)
             self?.animator().alphaValue = visible ? 1 : 0
         }, completionHandler: { [weak self] in
-            if !visible { self?.isHidden = true }
+            MainActor.assumeIsolated {
+                guard let self, self.visibilityAnimationGeneration == generation, !self.isVisible else { return }
+                self.isHidden = true
+            }
         })
     }
 }

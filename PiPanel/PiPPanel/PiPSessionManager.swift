@@ -139,6 +139,7 @@ final class PiPSessionManager: NSObject, ObservableObject {
     private let cornerPiPController = WindowCornerPiPController()
     private var settingsCancellables: Set<AnyCancellable> = []
     private var virtualDisplayIntrusionGuardTask: Task<Void, Never>?
+    private var intrusionScreenObserver: NSObjectProtocol?
     private var lastSafeWindowFrames: [CGWindowID: CGRect] = [:]
 
     override init() {
@@ -163,9 +164,33 @@ final class PiPSessionManager: NSObject, ObservableObject {
     /// pay the AX lookup cost only for a window that actually occupies a managed display.
     private func startVirtualDisplayIntrusionGuard() {
         virtualDisplayIntrusionGuardTask?.cancel()
+        if let intrusionScreenObserver {
+            NotificationCenter.default.removeObserver(intrusionScreenObserver)
+        }
+        intrusionScreenObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.recoverIntrudingWindowsIfNeeded()
+            }
+        }
         virtualDisplayIntrusionGuardTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 750_000_000)
+                let intervalNs: UInt64
+                if let self {
+                    if VirtualDisplayHost.activeDisplayIDs.isEmpty {
+                        intervalNs = 5_000_000_000
+                    } else if self.sessions.isEmpty {
+                        intervalNs = 4_000_000_000
+                    } else {
+                        intervalNs = 1_500_000_000
+                    }
+                } else {
+                    return
+                }
+                try? await Task.sleep(nanoseconds: intervalNs)
                 guard !Task.isCancelled else { return }
                 self?.recoverIntrudingWindowsIfNeeded()
             }
@@ -173,41 +198,51 @@ final class PiPSessionManager: NSObject, ObservableObject {
     }
 
     private func recoverIntrudingWindowsIfNeeded() {
-        let managedFrames = VirtualDisplayHost.activeDisplayIDs.compactMap { displayID -> CGRect? in
-            let frame = CGDisplayBounds(displayID)
-            return frame.width > 0 && frame.height > 0 ? frame : nil
-        }
+        let managedFrames = ScreenGeometryCache.shared.managedDisplayFrames
         guard !managedFrames.isEmpty else { return }
 
-        let physicalFrames = realScreens().compactMap { screen -> CGRect? in
-            guard let displayID = Self.displayID(for: screen) else { return nil }
-            let frame = CGDisplayBounds(displayID)
-            return frame.width > 0 && frame.height > 0 ? frame : nil
-        }
+        let physicalFrames = ScreenGeometryCache.shared.physicalDisplayFrames
         guard !physicalFrames.isEmpty else { return }
 
-        let snapshots = Self.guardWindowSnapshots()
-        let liveWindowIDs = Set(snapshots.map(\.id))
-        lastSafeWindowFrames = lastSafeWindowFrames.filter { liveWindowIDs.contains($0.key) }
         let ownPID = ProcessInfo.processInfo.processIdentifier
+        var liveWindowIDs: Set<CGWindowID> = []
+        var intruders: [GuardedWindowSnapshot] = []
 
-        for snapshot in snapshots where snapshot.ownerPID != ownPID {
-            guard NSRunningApplication(processIdentifier: snapshot.ownerPID)?.activationPolicy == .regular else {
-                continue
+        WindowListReader.forEachWindow(options: [.optionOnScreenOnly, .excludeDesktopElements]) { entry in
+            guard entry.layer == 0,
+                  entry.ownerPID != ownPID,
+                  entry.frame.width > 60, entry.frame.height > 60 else {
+                return true
             }
-
+            liveWindowIDs.insert(entry.windowID)
+            guard PIDActivationPolicyCache.shared.isRegularApplication(pid: entry.ownerPID) else {
+                return true
+            }
             if !VirtualDisplayIntrusionPolicy.occupiesManagedDisplay(
-                snapshot.frame,
+                entry.frame,
                 managedFrames: managedFrames
             ) {
-                if physicalFrames.contains(where: {
-                    $0.contains(CGPoint(x: snapshot.frame.midX, y: snapshot.frame.midY))
-                }) {
-                    lastSafeWindowFrames[snapshot.id] = snapshot.frame
+                let center = CGPoint(x: entry.frame.midX, y: entry.frame.midY)
+                if physicalFrames.contains(where: { $0.contains(center) }) {
+                    lastSafeWindowFrames[entry.windowID] = entry.frame
                 }
-                continue
+                return true
             }
+            intruders.append(GuardedWindowSnapshot(
+                id: entry.windowID,
+                ownerPID: entry.ownerPID,
+                title: entry.title,
+                frame: entry.frame
+            ))
+            return true
+        }
 
+        if lastSafeWindowFrames.count > liveWindowIDs.count {
+            lastSafeWindowFrames = lastSafeWindowFrames.filter { liveWindowIDs.contains($0.key) }
+        }
+        guard !intruders.isEmpty else { return }
+
+        for snapshot in intruders {
             guard let axWindow = AXWindowLocator.locate(
                 ownerPID: snapshot.ownerPID,
                 approximateFrame: snapshot.frame,
@@ -245,28 +280,6 @@ final class PiPSessionManager: NSObject, ObservableObject {
             debugTrace(
                 "vdisplay guard: recovered unrelated windowID=\(snapshot.id) pid=\(snapshot.ownerPID) "
                 + "from=\(snapshot.frame) to=\(targetFrame)"
-            )
-        }
-    }
-
-    private static func guardWindowSnapshots() -> [GuardedWindowSnapshot] {
-        guard let windowInfo = CGWindowListCopyWindowInfo(
-            [.optionOnScreenOnly, .excludeDesktopElements],
-            kCGNullWindowID
-        ) as? [[String: Any]] else { return [] }
-
-        return windowInfo.compactMap { info in
-            guard let layer = info[kCGWindowLayer as String] as? NSNumber, layer.intValue == 0,
-                  let id = info[kCGWindowNumber as String] as? NSNumber,
-                  let ownerPID = info[kCGWindowOwnerPID as String] as? NSNumber,
-                  let bounds = info[kCGWindowBounds as String] as? NSDictionary,
-                  let frame = CGRect(dictionaryRepresentation: bounds),
-                  frame.width > 60, frame.height > 60 else { return nil }
-            return GuardedWindowSnapshot(
-                id: CGWindowID(id.uint32Value),
-                ownerPID: pid_t(ownerPID.int32Value),
-                title: info[kCGWindowName as String] as? String,
-                frame: frame
             )
         }
     }
@@ -363,18 +376,20 @@ final class PiPSessionManager: NSObject, ObservableObject {
         guard sessions.isEmpty else { return }
         startingSourcePIDs.insert(windowInfo.ownerPID)
 
-        // Screen selection must happen after launch-time pre-warming finishes. Otherwise a user
-        // triggering PiP during the brief initial topology setup could have the source matched
-        // against an intermediate arrangement. Concurrent callers await the same pool warm-up.
+        // Screen selection must happen after launch-time pre-warming finishes. Capture the hero
+        // transition snapshot concurrently so the visual morph begins with zero extra latency.
         Task { @MainActor [weak self] in
-            await VirtualDisplayPool.shared.warmUp(
+            async let warmUp: Void = VirtualDisplayPool.shared.warmUp(
                 longEdge: CGFloat(SettingsStore.shared.virtualDisplayLongEdge)
             )
-            self?.startPreparedSession(for: windowInfo)
+            async let snapshot = WindowTransitionAnimator.captureSnapshot(for: windowInfo)
+            _ = await warmUp
+            let capturedSnapshot = await snapshot
+            self?.startPreparedSession(for: windowInfo, snapshot: capturedSnapshot)
         }
     }
 
-    private func startPreparedSession(for originalWindowInfo: WindowInfo) {
+    private func startPreparedSession(for originalWindowInfo: WindowInfo, snapshot: CGImage?) {
         guard !isPreparingForTermination else {
             startingSourcePIDs.remove(originalWindowInfo.ownerPID)
             return
@@ -392,9 +407,19 @@ final class PiPSessionManager: NSObject, ObservableObject {
         // The launch-time topology setup may have completed between gesture detection and this
         // point. Refresh the live AX frame so target-screen matching never uses that stale sample.
         var windowInfo = originalWindowInfo
-        if let axWindow = AXWindowLocator.locate(originalWindowInfo),
-           let liveFrame = AXWindowLocator.frame(of: axWindow) {
-            windowInfo.frame = liveFrame
+        if let axWindow = AXWindowLocator.locate(originalWindowInfo) {
+            if let liveFrame = AXWindowLocator.frame(of: axWindow) {
+                windowInfo.frame = liveFrame
+            }
+            if FullscreenWindowPolicy.shouldBlockGestureActivation(
+                isAXFullScreen: AXWindowLocator.isFullScreen(axWindow),
+                windowFrame: windowInfo.frame,
+                physicalFrames: ScreenGeometryCache.shared.physicalDisplayFrames
+            ) {
+                debugTrace("startPreparedSession ignored: fullscreen window id=\(windowInfo.id)")
+                startingSourcePIDs.remove(originalWindowInfo.ownerPID)
+                return
+            }
         }
         let siblingCaptureSessions = sessions.map(\.captureSession)
 
@@ -411,15 +436,27 @@ final class PiPSessionManager: NSObject, ObservableObject {
                 corner: SettingsStore.shared.defaultStackingCorner
             )
         }
-        debugTrace("creating PiPPanelController with frame \(panelFrame)")
+        let sourceAppKitFrame = ScreenGeometryCache.shared.appKitFrame(fromQuartzFrame: windowInfo.frame)
+        let physicalAppKitFrames = realScreens().map(\.frame)
+        let willHeroMorph = !WindowTransitionAnimator.isRunningUnitTests
+            && !WindowTransitionAnimator.shouldReduceMotion
+            && WindowTransitionGeometry.shouldUseHeroMorph(
+                sourceAppKitFrame: sourceAppKitFrame,
+                targetPanelFrame: panelFrame,
+                physicalAppKitFrames: physicalAppKitFrames
+            )
+
+        debugTrace("creating PiPPanelController with frame \(panelFrame) heroMorph=\(willHeroMorph)")
         let panelController = PiPPanelController(
             initialFrame: panelFrame,
             nativeSize: windowInfo.frame.size,
             windowTitle: windowInfo.title,
-            sourceBundleIdentifier: windowInfo.ownerBundleIdentifier
+            sourceBundleIdentifier: windowInfo.ownerBundleIdentifier,
+            deferEntrancePresentation: willHeroMorph
         )
         panelController.delegate = self
-        debugTrace("panel created and ordered front")
+        panelController.videoView.seedStartupSnapshot(snapshot)
+        debugTrace("panel created")
 
         let framePresenter = LatestVideoFramePresenter(panelController: panelController)
         let captureSession = CaptureSession(windowInfo: windowInfo, framePresenter: framePresenter)
@@ -431,7 +468,7 @@ final class PiPSessionManager: NSObject, ObservableObject {
                 .filter { $0 !== captureSession }
         }
         captureSession.targetFPS = SettingsStore.shared.targetFPS
-        captureSession.captureDisplayMaximumFPS = DisplayRefreshRate.maximumPhysicalFPS()
+        captureSession.captureDisplayMaximumFPS = ScreenGeometryCache.shared.maximumPhysicalFPS
         captureSession.presentationDisplayMaximumFPS = DisplayRefreshRate.fps(for: sourceScreen)
         captureSession.virtualDisplayLongEdge = SettingsStore.shared.virtualDisplayLongEdge
         captureSession.maxOutputLongEdge = CGFloat(SettingsStore.shared.captureOutputLongEdge)
@@ -448,21 +485,42 @@ final class PiPSessionManager: NSObject, ObservableObject {
         sessions.append(session)
         sessionsByCaptureSession[ObjectIdentifier(captureSession)] = session
 
-        Task {
-            defer { self.startingSourcePIDs.remove(windowInfo.ownerPID) }
-            debugTrace("calling captureSession.start()")
-            do {
-                try await captureSession.start(reanchoring: siblingCaptureSessions)
-                debugTrace("captureSession.start() returned successfully")
-                await self.stabilizePanelPlacement(
-                    for: session,
-                    onSourceDisplayID: sourceDisplayID,
-                    anchor: placementAnchor
-                )
-            } catch {
-                debugTrace("Failed to start capture: \(error)")
-                self.stopSession(session)
+        let beginCapture: () -> Void = { [weak self] in
+            guard let self else { return }
+            Task {
+                defer { self.startingSourcePIDs.remove(windowInfo.ownerPID) }
+                debugTrace("calling captureSession.start()")
+                do {
+                    try await captureSession.start(reanchoring: siblingCaptureSessions)
+                    debugTrace("captureSession.start() returned successfully")
+                    await self.stabilizePanelPlacement(
+                        for: session,
+                        onSourceDisplayID: sourceDisplayID,
+                        anchor: placementAnchor
+                    )
+                } catch {
+                    debugTrace("Failed to start capture: \(error)")
+                    self.stopSession(session, animatedExit: false)
+                }
             }
+        }
+
+        if willHeroMorph {
+            let token = WindowTransitionAnimator.shared.animateEnterPiP(
+                from: sourceAppKitFrame,
+                to: panelFrame,
+                snapshot: snapshot,
+                targetCornerRadius: CGFloat(SettingsStore.shared.panelCornerRadius),
+                targetOpacity: CGFloat(SettingsStore.shared.panelOpacity),
+                panelShadowEnabled: SettingsStore.shared.panelShadowEnabled,
+                onSourceCovered: beginCapture,
+                onComplete: { [weak panelController] in
+                    panelController?.presentAfterHeroTransition()
+                }
+            )
+            panelController.entranceTransitionToken = token
+        } else {
+            beginCapture()
         }
     }
 
@@ -476,16 +534,37 @@ final class PiPSessionManager: NSObject, ObservableObject {
         return SourceWindowMatcher.distance(lhs.frame, rhs.frame) < 600
     }
 
-    func stopSession(_ session: PiPSession) {
-        _ = stopTask(for: session)
+    func stopSession(_ session: PiPSession, animatedExit: Bool = false) {
+        _ = stopTask(for: session, animatedExit: animatedExit)
     }
 
     @discardableResult
-    private func stopTask(for session: PiPSession) -> Task<Void, Never>? {
+    private func stopTask(for session: PiPSession, animatedExit: Bool = false) -> Task<Void, Never>? {
         if let existing = stoppingTasks[session.id] { return existing }
         guard sessions.contains(where: { $0.id == session.id }),
               stoppingSessionIDs.insert(session.id).inserted else { return nil }
+
+        let exitPanelFrame = session.panelController.panel.frame
+        let exitAlpha = session.panelController.panel.alphaValue
+        let shouldPlayExitMorph = animatedExit && !isPreparingForTermination && exitAlpha > 0.05
+        let exitSnapshot = shouldPlayExitMorph ? session.panelController.snapshotForExitTransition() : nil
+        let destinationAppKitFrame: CGRect? = shouldPlayExitMorph
+            ? session.captureSession.originalFrame.map { ScreenGeometryCache.shared.appKitFrame(fromQuartzFrame: $0) }
+            : nil
+
         session.panelController.close()
+
+        if shouldPlayExitMorph {
+            WindowTransitionAnimator.shared.animateExitPiP(
+                from: exitPanelFrame,
+                to: destinationAppKitFrame,
+                snapshot: exitSnapshot,
+                sourceCornerRadius: CGFloat(SettingsStore.shared.panelCornerRadius),
+                sourceOpacity: exitAlpha,
+                panelShadowEnabled: SettingsStore.shared.panelShadowEnabled
+            )
+        }
+
         let task = Task { @MainActor [weak self] in
             await session.captureSession.stop()
             guard let self else { return }
@@ -680,9 +759,9 @@ final class PiPSessionManager: NSObject, ObservableObject {
 }
 
 extension PiPSessionManager: PiPPanelControllerDelegate {
-    func pipPanelControllerDidRequestClose(_ controller: PiPPanelController) {
+    func pipPanelControllerDidRequestClose(_ controller: PiPPanelController, animated: Bool) {
         guard let session = sessions.first(where: { $0.panelController === controller }) else { return }
-        stopSession(session)
+        stopSession(session, animatedExit: animated)
     }
 
 }
